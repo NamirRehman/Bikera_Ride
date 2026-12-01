@@ -92,6 +92,7 @@ export function useCachedData<T>({
   const [loading, setLoading] = useState(enabled && !initialUnwrapped.hit);
   const [error, setError] = useState<Error | null>(null);
   const mountedRef = useRef(true);
+  const generationRef = useRef(0);
   const dataRef = useRef<T | null>(initialUnwrapped.hit ? initialUnwrapped.value : null);
   const resolvedRef = useRef(initialUnwrapped.hit);
   const lastSuccessAtRef = useRef(initialUnwrapped.hit ? Date.now() : 0);
@@ -136,20 +137,24 @@ export function useCachedData<T>({
       return;
     }
     const key = cacheKey(type, identifier);
+    const generation = generationRef.current;
+    const isCurrent = () => mountedRef.current && generationRef.current === generation;
 
     const applyFresh = (freshData: T) => {
+      if (!isCurrent()) return;
       dataRef.current = freshData;
       resolvedRef.current = true;
       lastSuccessAtRef.current = Date.now();
       // Transition update: a tab press can commit ahead of this heavy render.
       startTransition(() => {
-        if (!mountedRef.current) return;
+        if (!isCurrent()) return;
         setData(freshData);
         setLoading(false);
         setError(null);
       });
       // JSON cache writes and success callbacks stay off the paint turn.
       setTimeout(() => {
+        if (!isCurrent()) return;
         if (!skipCache) {
           void dataCache.set(type, { v: freshData } satisfies CacheEnvelope<T>, identifier, customTtl);
         }
@@ -169,6 +174,7 @@ export function useCachedData<T>({
         }
 
         const cached = await dataCache.get<CacheEnvelope<T> | T>(type, identifier);
+        if (!isCurrent()) return;
         const unwrapped = unwrapCached<T>(cached.data);
         if (unwrapped.hit) {
           if (mountedRef.current) {
@@ -193,7 +199,7 @@ export function useCachedData<T>({
 
           void (async () => {
             await yieldToMain();
-            if (!mountedRef.current || !isFocusedRef.current) return;
+            if (!isCurrent() || !isFocusedRef.current) return;
             try {
               const freshData = await requestDeduplicator.execute(
                 key,
@@ -201,7 +207,7 @@ export function useCachedData<T>({
                 timeoutRef.current
               );
               await yieldToMain();
-              if (!mountedRef.current) return;
+              if (!isCurrent()) return;
               applyFresh(freshData);
             } catch (err) {
               if (__DEV__) console.warn(`[CACHE] Background refresh failed for ${type}:`, err);
@@ -226,13 +232,13 @@ export function useCachedData<T>({
       const runFetch = async () => {
         // Paint the loader and flush a queued tab press before actor setup.
         await yieldToMain();
-        if (!mountedRef.current) return;
+        if (!isCurrent()) return;
         if (tierRef.current !== 'bootstrap' && !isFocusedRef.current) return;
 
         const freshData = await requestDeduplicator.execute(key, () => fetcherRef.current(), timeoutRef.current);
         // Decode already ran inside the request. Let navigation run before setState.
         await yieldToMain();
-        if (!mountedRef.current) return;
+        if (!isCurrent()) return;
         applyFresh(freshData);
       };
 
@@ -241,7 +247,7 @@ export function useCachedData<T>({
       }
     } catch (err: any) {
       const errorObj = err instanceof Error ? err : new Error(String(err));
-      if (mountedRef.current) {
+      if (isCurrent()) {
         // Keep unresolved so revisiting the screen retries instead of staying empty
         resolvedRef.current = false;
         setError(errorObj);
@@ -252,10 +258,12 @@ export function useCachedData<T>({
   }, [type, identifier, enabled, skipCache, customTtl, withinMinInterval, networkAllowed]);
 
   const refetch = useCallback(async () => {
+    generationRef.current += 1;
+    requestDeduplicator.cancel(cacheKey(type, identifier));
     lastSuccessAtRef.current = 0;
     resolvedRef.current = false;
     await fetchData(true);
-  }, [fetchData]);
+  }, [fetchData, type, identifier]);
 
   const invalidate = useCallback(async () => {
     await dataCache.invalidate(type, identifier);
@@ -267,6 +275,7 @@ export function useCachedData<T>({
   useEffect(() => {
     if (identityKeyRef.current === identityKey) return;
     identityKeyRef.current = identityKey;
+    generationRef.current += 1;
 
     const nextCached = !skipCache
       ? dataCache.peekSync<CacheEnvelope<T> | T>(type, identifier)
@@ -335,9 +344,14 @@ export function useCachedData<T>({
     if (!enabled) return undefined;
     return dataCache.subscribe((event) => {
       if (!eventMatchesHook(event, type, identifier)) return;
+      generationRef.current += 1;
+      requestDeduplicator.cancel(cacheKey(type, identifier));
+      // A ride usually finishes while History is unfocused. Its in-memory result
+      // must become stale too, otherwise the focus throttle keeps the old empty list.
+      lastSuccessAtRef.current = 0;
+      resolvedRef.current = false;
       if (!isFocusedRef.current) return;
       if (tierRef.current !== 'bootstrap' && !startupGate.isUnlocked()) return;
-      lastSuccessAtRef.current = 0;
       void fetchData(true);
     });
   }, [enabled, type, identifier, fetchData]);

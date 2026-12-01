@@ -39,6 +39,31 @@ This privacy change does not provide the full demo access Apple separately reque
 If advertising tracking is added later, implement consent and update both the native
 privacy configuration and store declarations before shipping it.
 
+## Ride history
+
+History reads the signed rider's completed account sessions, legacy validator
+routes, saved account summaries, and this device's ride files. A completed session
+does not have to wait for validation or XP to appear. Local files are linked to
+the account session receipt so a shared ride appears once. XP comes from recorded
+transactions, not a distance estimate. Each source retains cached rows on a failed
+refresh, and saving a ride invalidates History even while that screen is closed.
+
+Private rides recorded in BikApp remain in that browser. To see one on a phone,
+use **History → Ride files → Save summary to account** in BikApp, or choose account
+sharing when recording. A summary syncs the date, time and distance; it does not
+upload the private GPS file or earn XP. Both devices must use the same Bikera account.
+
+Run `npm run test:ride-integrations` and `npm run typecheck`. On a device, verify:
+
+1. Open History, record a shared ride, stop it, and return to History immediately.
+   It should appear once before rewards are processed, including after relaunch.
+2. Record a private ride. It should appear as **On this device**, remain available
+   offline, and stay out of another account's history on the same phone.
+3. Save a private browser ride's summary to the account in BikApp, then pull down
+   to refresh mobile History. Check the distance and Week/Month/Year filters.
+4. Disconnect the network and refresh. Existing rows should remain visible with
+   a retry message; reconnect and refresh again to recover.
+
 ## Getting Started
 
 ### Prerequisites

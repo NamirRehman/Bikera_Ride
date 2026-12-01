@@ -279,12 +279,17 @@ test('local route erasure removes only the requested owner, preserving other acc
     write(value) { files.set(this.name, value); }
     delete() { files.delete(this.name); }
   }
-  const rides = loadService('rideFiles', { 'expo-file-system': { File, Directory: class {}, Paths: { document: 'test' } }, 'expo-sharing': {} });
+  const invalidated = [];
+  const rides = loadService('rideFiles', {
+    'expo-file-system': { File, Directory: class {}, Paths: { document: 'test' } }, 'expo-sharing': {},
+    './dataCache': { dataCache: { invalidate: async (...args) => invalidated.push(args) } },
+  });
   await rides.eraseLocalRides(principal);
   assert.equal(files.has('mine.json'), false);
   assert.equal(files.has('theirs.json'), true);
   assert.equal(files.has('guest.json'), true);
   assert.equal(JSON.parse(files.get('index.json')).length, 2);
+  assert.deepEqual(invalidated, [['history', principal]]);
 });
 
 test('local route cleanup failures are reported after successful canister erasure', async () => {
@@ -362,4 +367,314 @@ test('camera permission is enabled and iOS app entitlements are not duplicated',
   assert.equal(builds.production.ios.autoIncrement, true);
   assert.equal(builds.production.android.autoIncrement, true);
   assert.equal(builds['production-apk'].android.autoIncrement, true);
+});
+
+const ns = value => BigInt(value) * 1_000_000n;
+function accountSession(id, start = rideStart, overrides = {}) {
+  return {
+    id, userId: rider, startTime: ns(start), endTime: [ns(start + 360_000)], isActive: false,
+    duration: 360_000n, distance: 1200n, avgSpeed: 2n, maxSpeed: 22n, route: [],
+    provenance: { deviceRecorded: true, attestations: [] }, ...overrides,
+  };
+}
+const historyService = actors => loadService('ride-history', { '../utils/actors': actors || {} });
+
+test('history reads signed completed account sessions even when no validator routes exist, including later pages', async () => {
+  const offsets = [];
+  const records = Array.from({ length: 21 }, (_, i) => accountSession(`ride-${i}`, rideStart + i * 3_600_000));
+  records.push(accountSession('active', rideStart, { isActive: true, endTime: [] }));
+  // Older timestamps were milliseconds. Duration fields have also used several units.
+  records[0].startTime = BigInt(rideStart);
+  records[0].endTime = [BigInt(rideStart + 360_000)];
+  const service = historyService({ getBikeraUserActor: (_options, signed) => {
+    assert.equal(signed, identity);
+    return { getActivitySessions: async (owner, [limit], [offset]) => {
+      assert.equal(owner.toText(), principal);
+      assert.equal(limit, 20n);
+      offsets.push(offset);
+      return records.slice(Number(offset), Number(offset + limit));
+    } };
+  } });
+  const source = await service.fetchSessionHistory(principal, identity);
+  assert.equal(source.owner, principal);
+  assert.deepEqual(offsets, [0n, 20n]);
+  const rides = service.buildRideHistory(source.rides, [], [], []);
+  assert.equal(rides.length, 21);
+  assert.equal(rides[0].id, 'ride-20');
+  assert.equal(rides.at(-1).duration, 360);
+  assert.equal(rides.at(-1).avgSpeed, 12);
+  assert.equal(rides.at(-1).distance, 1.2);
+  assert.equal(rides.at(-1).status, 'account');
+  assert.ok(rides.every(ride => ride.xpEarned === 0));
+  assert.doesNotThrow(() => JSON.stringify(source));
+  await assert.rejects(service.fetchSessionHistory(principal, null), /Sign in/);
+  await assert.rejects(service.fetchSessionHistory(other.toText(), identity), /session has changed/);
+});
+
+test('legacy history queries are signed, paginate, and retain unverified rides', async () => {
+  const route = { routeId: 'legacy', createdAt: endedAt, duration: 45n, totalDistance: 200n, avgSpeed: 16n, maxSpeed: 19n, isValid: false };
+  const calls = [];
+  const service = historyService({ getBikeraValidatorActor: options => {
+    assert.equal(options.agentOptions.identity, identity);
+    return { getUserRoutePage: async (owner, [since], activity, offset, limit) => {
+      assert.equal(owner.toText(), principal);
+      assert.equal(since, startedAt);
+      assert.equal(activity.length, 0);
+      assert.equal(limit, 50n);
+      calls.push(offset);
+      return { total: 2n, rows: offset === 0n ? [route] : [{ ...route, routeId: 'valid', isValid: true }] };
+    } };
+  } });
+  const source = await service.fetchRouteHistory(principal, identity, rideStart);
+  assert.deepEqual(calls, [0n, 1n]);
+  assert.deepEqual(plain(source.rides.map(ride => ride.status)), ['unverified', 'validated']);
+  assert.equal(source.rides[0].duration, 45);
+});
+
+test('saved summaries are owner queries; only a missing optional method may fall back to older history APIs', async () => {
+  let failure;
+  const service = historyService({ getBikeraUserActor: (_options, signed) => {
+    assert.equal(signed, identity);
+    return { getSavedRideSummaries: async () => {
+      if (failure) throw Error(failure);
+      return [{ id: 'browser-ride', startTime: startedAt, endTime: endedAt, distance: 200n }];
+    } };
+  } });
+  const [summary] = (await service.fetchSavedSummaryHistory(principal, identity)).rides;
+  assert.equal(summary.id, 'browser-ride');
+  assert.equal(summary.status, 'summary');
+  assert.equal(summary.xpEarned, 0);
+  failure = "Canister has no query method 'getSavedRideSummaries'";
+  assert.equal((await service.fetchSavedSummaryHistory(principal, identity)).rides.length, 0);
+  failure = 'Network connection lost';
+  await assert.rejects(service.fetchSavedSummaryHistory(principal, identity), /Network connection lost/);
+});
+
+test('history merges account, local, legacy and saved summaries without duplicating a shared ride or inventing rewards', async () => {
+  const service = historyService({ getBikeraUserActor: () => ({ getActivitySessions: async () => [accountSession('shared')] }) });
+  const { rides: sessions } = await service.fetchSessionHistory(principal, identity);
+  const baseFile = { title: 'Recorded ride', source: 'bikera', ownerPrincipal: principal, pointCount: 2,
+    startedAtMs: rideStart, endedAtMs: rideStart + 360_000, distanceM: 1200 };
+  const routes = [{ ...sessions[0], id: 'legacy', key: 'validated:legacy', status: 'validated' }];
+  const summaries = [{ ...sessions[0], id: 'browser', key: 'summary:browser', status: 'summary', routeType: 'bike' }];
+  const local = [
+    { ...baseFile, id: 'local-shared', shareWithAccount: true, accountSessionId: 'shared' },
+    { ...baseFile, id: 'private', shareWithAccount: false },
+    { ...baseFile, id: 'browser', shareWithAccount: false },
+  ];
+  const rides = service.buildRideHistory(sessions, routes, summaries, local, {
+    xp: [{ time: rideStart, amount: 3, distance: 1200, sessionId: 'shared' }],
+    rewards: [{ time: rideStart + 360_000, amount: 0.001 }],
+  });
+  assert.equal(rides.length, 3);
+  assert.equal(rides.reduce((sum, ride) => sum + ride.distance, 0).toFixed(1), '3.6');
+  const shared = rides.find(ride => ride.id === 'shared');
+  assert.equal(shared.status, 'validated');
+  assert.equal(shared.routeType, 'bike');
+  assert.equal(shared.xpEarned, 3);
+  assert.equal(shared.imeraEarned, 0.001);
+  assert.ok(rides.filter(ride => ride !== shared).every(ride => ride.xpEarned === 0 && ride.imeraEarned === 0));
+  assert.equal(service.filterRideHistory(rides, rideStart, 'bike').length, 3);
+  assert.equal(service.filterRideHistory(rides, rideStart + 1, 'all').length, 0);
+  assert.ok(!sessions[0].xpEarned, 'Combining rows must not mutate the cached source');
+});
+
+test('ambiguous matches stay separate; an exact file receipt takes priority over time matching', async () => {
+  const service = historyService({ getBikeraUserActor: () => ({ getActivitySessions: async () => [accountSession('shared')] }) });
+  const { rides: sessions } = await service.fetchSessionHistory(principal, identity);
+  const file = { title: 'Ride', source: 'bikera', pointCount: 2, startedAtMs: rideStart,
+    endedAtMs: rideStart + 360_000, distanceM: 1200, shareWithAccount: true };
+  const exact = { ...file, id: 'receipt', accountSessionId: 'shared' };
+  const legacy = { ...file, id: 'legacy' };
+  const rides = service.buildRideHistory(sessions, [], [], [legacy, exact]);
+  assert.deepEqual(plain(rides.map(ride => ride.id).sort()), ['legacy', 'shared']);
+  assert.equal(service.buildRideHistory(sessions, [], [], [legacy, { ...legacy, id: 'ambiguous' }]).length, 3);
+});
+
+test('private local saves refresh history and an account receipt updates the same file only for its owner', async () => {
+  const stored = new Map();
+  const invalidated = [];
+  class File {
+    constructor(_directory, name) { this.name = name; }
+    get exists() { return stored.has(this.name); }
+    textSync() { return stored.get(this.name); }
+    async text() { return this.textSync(); }
+    write(value) { stored.set(this.name, value); }
+  }
+  const service = loadService('rideFiles', {
+    'expo-file-system': { File, Directory: class { exists = true; }, Paths: { document: 'test' } },
+    'expo-sharing': {}, './dataCache': { dataCache: { invalidate: async (...args) => invalidated.push(args) } },
+  });
+  const ride = { id: 'local', title: 'Ride', source: 'bikera', shareWithAccount: false,
+    startedAtMs: rideStart, endedAtMs: rideStart + 45_000, distanceM: 200, points: sharedRide.route };
+  await service.saveLocalRide(ride, principal);
+  await assert.rejects(service.linkLocalRideToSession('local', other.toText(), 'shared'), /another account/);
+  await service.linkLocalRideToSession('local', principal, 'shared');
+  const mine = await service.listLocalRides(principal);
+  assert.equal(mine.length, 1);
+  assert.equal(mine[0].accountSessionId, 'shared');
+  assert.equal(mine[0].shareWithAccount, true);
+  assert.equal((await service.listLocalRides(other.toText())).length, 0);
+  assert.equal((await service.loadLocalRide('local')).points.length, 3);
+  assert.deepEqual(invalidated, [['history', principal], ['history', principal]]);
+});
+
+test('a ride saved while History is unfocused bypasses the focus throttle; failed refresh keeps previous rows', async () => {
+  // Minimal hook host: execute the actual hook with retained state/refs across
+  // focus changes, rather than asserting its source code contains a fix.
+  const slots = [];
+  const effects = [];
+  let cursor = 0;
+  let focused = true;
+  let focusEffect;
+  let cacheListener;
+  let cached = { v: [] };
+  let calls = 0;
+  let offline = false;
+  let nextResponse;
+  const sameDeps = (a, b) => a && b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const react = {
+    startTransition: fn => fn(),
+    useState(initial) {
+      const index = cursor++;
+      if (!slots[index]) slots[index] = { value: initial };
+      return [slots[index].value, value => { slots[index].value = typeof value === 'function' ? value(slots[index].value) : value; }];
+    },
+    useRef(initial) {
+      const index = cursor++;
+      if (!slots[index]) slots[index] = { current: initial };
+      return slots[index];
+    },
+    useCallback(fn, deps) {
+      const index = cursor++;
+      if (!slots[index] || !sameDeps(slots[index].deps, deps)) slots[index] = { value: fn, deps };
+      return slots[index].value;
+    },
+    useEffect(fn, deps) {
+      const index = cursor++;
+      if (!slots[index] || !sameDeps(slots[index].deps, deps)) {
+        const previous = slots[index];
+        slots[index] = { deps };
+        effects.push(() => { previous?.cleanup?.(); slots[index].cleanup = fn(); });
+      }
+    },
+  };
+  const cache = {
+    peekSync: () => ({ data: cached, isStale: false }),
+    get: async () => ({ data: cached, isStale: false }),
+    set: async (_type, value) => { cached = value; },
+    subscribe: listener => { cacheListener = listener; return () => {}; },
+  };
+  const { useCachedData } = loadService('../hooks/useCachedData', {
+    react,
+    '@react-navigation/native': { useIsFocused: () => focused, useFocusEffect: callback => { focusEffect = callback; } },
+    '../services/dataCache': { dataCache: cache },
+    '../services/requestDeduplicator': { requestDeduplicator: { execute: (_key, fn) => fn(), cancel() {} } },
+    '../services/appStateManager': { appStateManager: { on() {}, off() {} } },
+    '../services/startupGate': { startupGate: { isUnlocked: () => true } },
+    '../utils/yieldToMain': { yieldToMain: async () => {} },
+  }, { __DEV__: false });
+  const fetcher = async () => {
+    calls++;
+    if (offline) throw Error('Offline');
+    if (nextResponse) {
+      const response = nextResponse;
+      nextResponse = null;
+      return response;
+    }
+    return ['completed-ride'];
+  };
+  const render = () => {
+    cursor = 0;
+    const result = useCachedData({ type: 'history', identifier: `${principal}:sessions-v2`, fetcher, refetchOnFocus: true });
+    while (effects.length) effects.shift()();
+    return result;
+  };
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  render();
+  focusEffect();
+  await flush();
+  assert.equal(calls, 0, 'Initially the fresh cached empty list is allowed');
+
+  focused = false;
+  render();
+  cached = null;
+  cacheListener({ kind: 'invalidateMany', keys: [{ type: 'history', identifier: principal }] });
+  focused = true;
+  render();
+  focusEffect();
+  await flush();
+  assert.equal(calls, 1, 'Finishing a ride must invalidate the hook even when unfocused');
+  let result = render();
+  assert.deepEqual(plain(result.data), ['completed-ride']);
+
+  offline = true;
+  await result.refetch();
+  result = render();
+  assert.deepEqual(plain(result.data), ['completed-ride']);
+  assert.match(result.error.message, /Offline/);
+  offline = false;
+  await result.refetch();
+  result = render();
+  assert.equal(result.error, null);
+  assert.deepEqual(plain(result.data), ['completed-ride']);
+
+  // A slow query sent before Stop must not restore its empty list after the
+  // ride invalidates History, even if that response arrives while unfocused.
+  let release;
+  nextResponse = new Promise(resolve => { release = resolve; });
+  const outdatedRefresh = result.refetch();
+  await flush();
+  focused = false;
+  render();
+  cached = null;
+  cacheListener({ kind: 'invalidateMany', keys: [{ type: 'history', identifier: principal }] });
+  release([]);
+  await outdatedRefresh;
+  await flush();
+  assert.equal(cached, null, 'The response from before Stop must not repopulate the invalidated cache');
+  focused = true;
+  render();
+  focusEffect();
+  await flush();
+  result = render();
+  assert.deepEqual(plain(result.data), ['completed-ride']);
+});
+
+test('the runtime Candid interface can decode account ride summaries', async () => {
+  const { IDL } = require('@dfinity/candid');
+  const file = path.join(__dirname, '../src/declarations/bikera_user/bikera_user.did.js');
+  const { idlFactory } = await import(`data:text/javascript,${encodeURIComponent(fs.readFileSync(file, 'utf8'))}`);
+  const method = idlFactory({ IDL })._fields.find(([name]) => name === 'getSavedRideSummaries')[1];
+  assert.deepEqual(method.annotations, ['query']);
+  const summary = { id: 'web-ride', startTime: startedAt, endTime: endedAt, distance: 200n };
+  assert.deepEqual(IDL.decode(method.retTypes, IDL.encode(method.retTypes, [[summary]])), [[summary]]);
+});
+
+test('stopping a shared ride makes the finished session visible in History before validator or XP processing', async () => {
+  let session = accountSession('live-ride', rideStart, { isActive: true, endTime: [], distance: 0n });
+  const actor = {
+    getActivitySession: async () => [session],
+    updateActivitySessionWithPoints: async (_id, distance, maxSpeed, avgSpeed, route) => {
+      session = { ...session, distance, maxSpeed, avgSpeed, route };
+      return { ok: 'updated' };
+    },
+    endActivitySession: async () => {
+      session = { ...session, isActive: false, endTime: [endedAt] };
+      return { ok: 'finished' };
+    },
+    getActivitySessions: async () => [session],
+  };
+  const actors = { getBikeraUserActor: (_options, signed) => { assert.equal(signed, identity); return actor; } };
+  const { saveSharedRide } = loadService('sharedRide', { '../utils/actors': actors });
+  const history = historyService(actors);
+  assert.equal((await history.fetchSessionHistory(principal, identity)).rides.length, 0);
+  const saved = await saveSharedRide(sharedRide, identity);
+  const source = await history.fetchSessionHistory(principal, identity);
+  const [ride] = history.buildRideHistory(source.rides, [], [], []);
+  assert.equal(ride.id, saved.id);
+  assert.equal(ride.distance, 0.2);
+  assert.equal(ride.duration, 45);
+  assert.equal(ride.status, 'account');
+  assert.equal(ride.xpEarned, 0);
 });

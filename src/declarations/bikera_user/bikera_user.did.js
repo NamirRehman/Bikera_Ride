@@ -234,6 +234,12 @@ export const idlFactory = ({ IDL }) => {
       'accuracy' : IDL.Opt(IDL.Float64),
     }),
   });
+  const SavedRideSummary = IDL.Record({
+    'id' : IDL.Text,
+    'startTime' : Timestamp,
+    'endTime' : Timestamp,
+    'distance' : Distance,
+  });
   return IDL.Service({
     'addAdminPrincipal' : IDL.Func([IDL.Principal], [Result], []),
     'addTrustedRideReader' : IDL.Func([IDL.Principal], [Result], []),
@@ -252,6 +258,7 @@ export const idlFactory = ({ IDL }) => {
     'eraseUserDataGDPR' : IDL.Func([UserId], [Result], []),
     'getActiveUsers' : IDL.Func([Timestamp], [IDL.Vec(UserId)], ['query']),
     'getActiveUsersCount' : IDL.Func([], [IDL.Nat], ['query']),
+    'getSavedRideSummaries' : IDL.Func([], [IDL.Vec(SavedRideSummary)], ['query']),
     'getActivitySession' : IDL.Func(
         [UserId, IDL.Text],
         [IDL.Opt(ActivitySession)],

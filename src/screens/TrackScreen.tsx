@@ -13,7 +13,6 @@ import { ThreeDotLoader } from '../components/ThreeDotLoader';
 import {
   getBikeraUserActor,
   getBikeraConsensusActor,
-  getBikeraXpActor,
 } from '../utils/actors';
 import { invalidateAfterRide } from '../utils/cacheHelpers';
 import { ShadowWorkerService } from '../services/ShadowWorkerService';
@@ -24,7 +23,7 @@ import { saveSharedRide, type SharedRide } from '../services/sharedRide';
 import type { LocationPoint } from '../declarations/bikera_user/bikera_user.did';
 import { useToastHelpers } from '../contexts/ToastContext';
 import { rideAutoStart } from '../services/rideAutoStart';
-import { rideFromPoints, saveLocalRide, type RidePoint } from '../services/rideFiles';
+import { rideFromPoints, saveLocalRide, linkLocalRideToSession, type LocalRide, type RidePoint } from '../services/rideFiles';
 
 const { width } = Dimensions.get('window');
 
@@ -106,6 +105,7 @@ export function TrackScreen() {
   const routePointsRef = useRef<Array<{ latitude: number; longitude: number; timestamp: number; accuracy?: number }>>([]);
   // The whole route of this ride, kept on the device so it can be exported as GPX from Ride Files.
   const fullRouteRef = useRef<RidePoint[]>([]);
+  const localRouteFileRef = useRef<LocalRide | null>(null);
   const sessionRef = useRef<SessionData>(session);
   const startTimeRef = useRef<number | null>(null);
   const pausedDurationRef = useRef<number>(0);
@@ -422,18 +422,23 @@ export function TrackScreen() {
       const saved = await saveSharedRide(pending.ride, identity);
       pendingSharedRideRef.current = null;
       setSharedRideStatus(saved ? 'saved' : 'noDistance');
+      if (saved && localRouteFileRef.current) {
+        localRouteFileRef.current.accountSessionId = saved.id;
+        try {
+          await linkLocalRideToSession(localRouteFileRef.current.id, pending.owner, saved.id);
+        } catch (err) {
+          addLog('warn', 'Could not link local route to saved account ride', err);
+        }
+      }
+      // The ride is already saved. History must refresh even if subsequent race/XP processing fails.
+      await invalidateAfterRide(pending.owner);
       // The worker can match its confirmation to the existing finished session.
       void ShadowWorkerService.flushBatch(pending.owner)
         .catch((err) => addLog('warn', 'Ride confirmation flush failed', err));
       if (!saved) return;
       void (async () => {
-        const results = await Promise.allSettled([
-          getBikeraXpActor({}, identity).addDistanceXPBatch(identity.getPrincipal(), saved.distance)
-            .finally(() => invalidateAfterRide(pending.owner)),
-          submitSessionToJoinedPools(saved, identity),
-        ]);
-        const raceSync = results[1];
-        if (raceSync.status === 'rejected' || raceSync.value.failed) {
+        const raceSync = await submitSessionToJoinedPools(saved, identity);
+        if (raceSync.failed) {
           info('Ride saved', 'Some races could not sync. Open the race in Bikera Staking to submit this ride.');
         }
       })().catch((err) => addLog('warn', 'Post-ride sync failed', err));
@@ -704,6 +709,7 @@ export function TrackScreen() {
     setIsStarting(true);
     shareConsentRef.current = shareWithBikera;
     sessionIdRef.current = null;
+    localRouteFileRef.current = null;
     setLocalRouteSaved(false);
     setSharedRideStatus(null);
 
@@ -985,7 +991,13 @@ export function TrackScreen() {
     savingLocalRouteRef.current = true;
     setSavingLocalRoute(true);
     try {
-      await saveLocalRide(rideFromPoints(`Bikera ride ${new Date(route[0].timestampMs).toLocaleString()}`, route), principal || '');
+      const file = localRouteFileRef.current ?? {
+        ...rideFromPoints(`Bikera ride ${new Date(route[0].timestampMs).toLocaleString()}`, route),
+        shareWithAccount: shareConsentRef.current,
+        accountSessionId: sessionIdRef.current ?? undefined,
+      };
+      localRouteFileRef.current = file;
+      await saveLocalRide(file, principal || '');
       fullRouteRef.current = [];
       setLocalRouteSaved(true);
     } finally {

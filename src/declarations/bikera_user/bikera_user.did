@@ -282,6 +282,12 @@ type ActivitySession =
    startTime: Timestamp;
    userId: UserId;
  };
+type SavedRideSummary = record {
+  id: text;
+  startTime: Timestamp;
+  endTime: Timestamp;
+  distance: Distance;
+};
 service : {
   addAdminPrincipal: (principal) -> (Result);
   addTrustedRideReader: (principal) -> (Result);
@@ -313,6 +319,7 @@ service : {
   getActiveUsers: (Timestamp) -> (vec UserId) query;
   /// Get count of currently active users (for admin/stats)
   getActiveUsersCount: () -> (nat) query;
+  getSavedRideSummaries: () -> (vec SavedRideSummary) query;
   getActivitySession: (UserId, text) -> (opt ActivitySession) query;
   /// Get activity sessions with pagination (limit and offset)
   /// Returns sessions sorted by startTime (newest first)

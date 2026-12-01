@@ -4,11 +4,15 @@
  */
 import { Directory, File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
+import { dataCache } from './dataCache';
 
 export type RidePoint = { latitude: number; longitude: number; timestampMs: number };
 export type LocalRide = {
   id: string;
   ownerPrincipal?: string;
+  /** Exact account receipt prevents a shared ride appearing twice in history. */
+  accountSessionId?: string;
+  shareWithAccount?: boolean;
   title: string;
   source: 'bikera' | 'gpx' | 'fit';
   startedAtMs: number;
@@ -49,6 +53,7 @@ export async function saveLocalRide(ride: LocalRide, ownerPrincipal: string): Pr
   rideFile(ride.id).write(JSON.stringify(stored));
   const { points, ...summary } = stored;
   writeIndex([{ ...summary, pointCount: points.length }, ...readIndex().filter((r) => r.id !== ride.id)]);
+  await dataCache.invalidate('history', ownerPrincipal);
 }
 
 export async function listLocalRides(ownerPrincipal: string): Promise<LocalRideSummary[]> {
@@ -61,10 +66,18 @@ export async function loadLocalRide(id: string): Promise<LocalRide> {
   return JSON.parse(await rideFile(id).text());
 }
 
+export async function linkLocalRideToSession(id: string, ownerPrincipal: string, sessionId: string): Promise<void> {
+  const ride = await loadLocalRide(id);
+  if (ride.ownerPrincipal !== ownerPrincipal) throw new Error('This ride belongs to another account.');
+  await saveLocalRide({ ...ride, accountSessionId: sessionId, shareWithAccount: true }, ownerPrincipal);
+}
+
 export async function deleteLocalRide(id: string): Promise<void> {
+  const owner = readIndex().find(ride => ride.id === id)?.ownerPrincipal;
   const file = rideFile(id);
   if (file.exists) file.delete();
   writeIndex(readIndex().filter((r) => r.id !== id));
+  await dataCache.invalidate('history', owner);
 }
 
 /** Account erasure must remove only this rider's local routes on a shared device. */

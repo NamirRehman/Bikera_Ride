@@ -37,6 +37,12 @@ export type AttestationSource__1 = { 'ShadowWorker' : null } |
   { 'AppleHealth' : null } |
   { 'GoogleFit' : null };
 export type Distance = bigint;
+export interface SavedRideSummary {
+  'id' : string,
+  'startTime' : Timestamp,
+  'endTime' : Timestamp,
+  'distance' : Distance,
+}
 export interface DistanceInRange {
   'attestedMeters' : Distance,
   'confirmedSessions' : bigint,
@@ -248,6 +254,7 @@ export interface _SERVICE {
   'getActiveUsers' : ActorMethod<[Timestamp], Array<UserId>>,
   'getActiveUsersCount' : ActorMethod<[], bigint>,
   'getActivitySession' : ActorMethod<[UserId, string], [] | [ActivitySession]>,
+  'getSavedRideSummaries' : ActorMethod<[], Array<SavedRideSummary>>,
   'getActivitySessions' : ActorMethod<
     [UserId, [] | [bigint], [] | [bigint]],
     Array<ActivitySession>

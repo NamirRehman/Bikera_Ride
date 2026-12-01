@@ -3,199 +3,114 @@ import { Pressable, Text, View, StyleSheet, ScrollView, FlatList, Platform } fro
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useNavigation } from '@react-navigation/native';
-import { Principal } from '@dfinity/principal';
 
 import { Screen } from '../components/Screen';
 import { Card } from '../components/Card';
 import { SectionHeader } from '../components/SectionHeader';
 import { colors } from '../theme/tokens';
 import { useAuth } from '../contexts/AuthContext';
-import { getBikeraValidatorActor } from '../utils/actors';
-import { fetchPeriodEarnings, fetchRideMatchRows, type RideMatchRow } from '../services/rideMatch';
-import type { RouteActivity, RouteSummary } from '../declarations/bikera_validator/bikera_validator.did';
+import { fetchHistoryEarnings } from '../services/rideMatch';
+import { requireRiderIdentity } from '../services/integration-utils';
+import { listLocalRides, type LocalRideSummary } from '../services/rideFiles';
+import {
+  buildRideHistory, filterRideHistory, fetchSessionHistory, fetchRouteHistory, fetchSavedSummaryHistory,
+  HISTORY_STATUS_LABELS, type HistoryRide, type HistorySource, type ActivityFilter,
+} from '../services/ride-history';
 import { useCachedData } from '../hooks/useCachedData';
 import { LoadingBlock } from '../components/LoadingBlock';
 import { ListSkeleton } from '../components/ListSkeleton';
 import { GuestBanner } from '../components/GuestBanner';
 import { PressableScale } from '../components/motion';
-import { formatDistanceKm, formatImeraTokens, formatXP, rideDurationSeconds } from '../utils/formatStats';
+import { formatDistanceKm, formatImeraTokens, formatXP } from '../utils/formatStats';
 import { VerifiedRidesPanel } from '../components/verified-rides-panel';
 
-interface RideHistory {
-  id: string;
-  date: string;
-  distance: number;
-  duration: number;
-  avgSpeed: number;
-  maxSpeed: number;
-  xpEarned: number;
-  imeraEarned: number;
-  routeType: 'bike' | 'walk' | 'run';
-}
-
-type ActivityFilter = 'all' | 'bike' | 'walk' | 'run';
 type TimeFilter = 'week' | 'month' | 'year';
-
-// Limit canister responses so history loads quickly (load in small batches)
 const HISTORY_PAGE_SIZE = 20;
 const PERIOD_DAYS = { week: 7, month: 30, year: 365 } as const;
-const ROUTE_ACTIVITY: Record<ActivityFilter, [] | [RouteActivity]> = {
-  all: [], walk: [{ Walk: null }], run: [{ Run: null }], bike: [{ Bike: null }],
-};
-type HistoryPage = { scope: string; rides: RideHistory[]; distance: number; hasMore: boolean };
-
-function lowerBound(items: RideMatchRow[], target: number): number {
-  let lo = 0;
-  let hi = items.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (items[mid].time < target) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
-function sumWindow(
-  items: RideMatchRow[],
-  start: number,
-  end: number,
-  accept?: (item: RideMatchRow) => boolean
-): number {
-  let sum = 0;
-  for (let i = lowerBound(items, start); i < items.length; i += 1) {
-    const item = items[i];
-    if (item.time > end) break;
-    if (!accept || accept(item)) sum += item.amount;
-  }
-  return sum;
-}
-
-function mapRoute(r: RouteSummary, xpEarned = 0, imeraEarned = 0): RideHistory {
-  const createdAt = Number(r.createdAt || 0n) / 1_000_000;
-  const distance = Number(r.totalDistance || 0n);
-  const avgSpeed = Number(r.avgSpeed || 0n);
-  const calculatedXP = distance > 0 ? Math.floor(distance / 1000) : 0;
-  let routeType: 'bike' | 'walk' | 'run' = 'bike';
-  if (avgSpeed < 5) routeType = 'walk';
-  else if (avgSpeed < 15) routeType = 'run';
-
-  return {
-    id: String(r.routeId || ''),
-    date: new Date(createdAt).toISOString(),
-    distance: distance / 1000,
-    duration: rideDurationSeconds(r.duration),
-    avgSpeed,
-    maxSpeed: Number(r.maxSpeed || 0n),
-    xpEarned: xpEarned > 0 ? xpEarned : calculatedXP,
-    imeraEarned,
-    routeType,
-  };
-}
+const NO_RIDES: HistoryRide[] = [];
+const NO_FILES: LocalRideSummary[] = [];
 
 export function HistoryScreen() {
   const navigation = useNavigation<any>();
-  const { principal, isGuest } = useAuth();
+  const { principal, isGuest, getIdentity } = useAuth();
+  const owner = principal || '';
+  const canSync = !!principal && !isGuest;
   const [filter, setFilter] = useState<ActivityFilter>('all');
   const [timeFilter, setTimeFilter] = useState<TimeFilter>('year');
   const [refreshing, setRefreshing] = useState(false);
   const [evidenceRefresh, setEvidenceRefresh] = useState(0);
   const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE_SIZE);
-  const [previousPage, setPreviousPage] = useState<HistoryPage | null>(null);
-  const historyScope = [principal, 'routes', timeFilter, filter].join(':');
 
-  const fetchHistoryData = useCallback(async (): Promise<HistoryPage> => {
-    const snapshot: HistoryPage = { scope: historyScope, rides: [], distance: 0, hasMore: false };
-    if (!principal) return snapshot;
-    const rider = Principal.fromText(principal);
-    const sinceMs = Date.now() - PERIOD_DAYS[timeFilter] * 86_400_000;
-    const since: [bigint] = [BigInt(sinceMs) * 1_000_000n];
-    const validator = getBikeraValidatorActor();
-    const rows: RouteSummary[] = [];
-    let offset = 0;
-    let total = 0;
-    while (offset < historyLimit) {
-      const page = await validator.getUserRoutePage(
-        rider, since, ROUTE_ACTIVITY[filter], BigInt(offset), BigInt(Math.min(50, historyLimit - offset))
-      );
-      total = Number(page.total);
-      snapshot.distance = Number(page.totalDistance) / 1_000;
-      rows.push(...page.rows.filter((route) => route.isValid));
-      offset += page.rows.length;
-      if (!page.rows.length || offset >= total) break;
-    }
-    snapshot.hasMore = offset < total;
-    if (!rows.length) return snapshot;
+  const fetchSessions = useCallback(() => fetchSessionHistory(owner, getIdentity()), [owner, getIdentity]);
+  const fetchRoutes = useCallback(() => fetchRouteHistory(owner, getIdentity(),
+    Date.now() - PERIOD_DAYS[timeFilter] * 86_400_000), [owner, getIdentity, timeFilter]);
+  const fetchSummaries = useCallback(() => fetchSavedSummaryHistory(owner, getIdentity()), [owner, getIdentity]);
+  const fetchFiles = useCallback(async () => ({ owner, files: await listLocalRides(owner) }), [owner]);
 
-    const oldest = Number(rows[rows.length - 1].createdAt / 1_000_000n);
-    const newest = Number(rows[0].createdAt / 1_000_000n);
-    const matched = await fetchRideMatchRows(rider, oldest, newest);
-    const xp = matched.xp.sort((a, b) => a.time - b.time);
-    const rewards = matched.rewards.sort((a, b) => a.time - b.time);
-    snapshot.rides = rows.map((route) => {
-      const created = Number(route.createdAt / 1_000_000n);
-      const distance = Number(route.totalDistance);
-      const start = created - 5 * 60_000;
-      const end = created + 5 * 60_000;
-      const xpEarned = sumWindow(xp, start, end, (tx) =>
-        tx.distance !== undefined && Math.abs(tx.distance - distance) <= distance * 0.1
-      );
-      return mapRoute(route, xpEarned, sumWindow(rewards, start, end + 5 * 60_000));
-    });
-    return snapshot;
-  }, [principal, historyScope, historyLimit, filter, timeFilter]);
-
-  const { data: historyData, loading: historyLoading, refetch, error: historyError } = useCachedData({
-    type: 'history',
-    identifier: [historyScope, historyLimit].join(':'),
-    fetcher: fetchHistoryData,
-    enabled: !!principal,
-    tier: 'normal',
-    refetchOnFocus: true,
-    refetchOnForeground: true,
-    minRefetchIntervalMs: 90_000,
+  // Separate sources retain their cached rows if one service fails. Local rides
+  // also work offline and are never sent to a canister by the history screen.
+  const sessions = useCachedData({
+    type: 'history', identifier: `${owner}:sessions-v2`, fetcher: fetchSessions,
+    enabled: canSync, refetchOnFocus: true, refetchOnForeground: true,
+    requestTimeoutMs: 30_000,
   });
+  const routes = useCachedData({
+    type: 'history', identifier: `${owner}:routes-v2:${timeFilter}`, fetcher: fetchRoutes,
+    enabled: canSync, refetchOnFocus: true, refetchOnForeground: true,
+    requestTimeoutMs: 30_000,
+  });
+  const summaries = useCachedData({
+    type: 'history', identifier: `${owner}:summaries-v2`, fetcher: fetchSummaries,
+    enabled: canSync, refetchOnFocus: true, refetchOnForeground: true,
+  });
+  const files = useCachedData({
+    type: 'history', identifier: `${owner}:files-v2`, fetcher: fetchFiles,
+    skipCache: true, tier: 'bootstrap', minRefetchIntervalMs: 0,
+    refetchOnFocus: true, refetchOnForeground: true,
+  });
+
   const fetchEarnings = useCallback(async () => {
-    if (!principal) return null;
+    const identity = requireRiderIdentity(getIdentity(), owner);
     const now = Date.now();
-    return fetchPeriodEarnings(Principal.fromText(principal), now - PERIOD_DAYS[timeFilter] * 86_400_000, now);
-  }, [principal, timeFilter]);
-  const { data: earnings, refetch: refreshEarnings } = useCachedData({
-    type: 'history',
-    identifier: [principal, 'earnings', timeFilter].join(':'),
-    fetcher: fetchEarnings,
-    enabled: !!principal,
-    tier: 'normal',
-    refetchOnFocus: true,
-    refetchOnForeground: true,
+    return { owner, ...await fetchHistoryEarnings(identity.getPrincipal(),
+      now - PERIOD_DAYS[timeFilter] * 86_400_000, now, identity) };
+  }, [owner, getIdentity, timeFilter]);
+  const earningsQuery = useCachedData({
+    type: 'history', identifier: `${owner}:earnings-v2:${timeFilter}`, fetcher: fetchEarnings,
+    enabled: canSync, refetchOnFocus: true, refetchOnForeground: true,
   });
-
-  useEffect(() => {
-    if (historyData?.scope === historyScope) setPreviousPage(historyData);
-  }, [historyData, historyScope]);
-
-  const page = historyData?.scope === historyScope ? historyData
-    : previousPage?.scope === historyScope ? previousPage : null;
-  const rides = page?.rides ?? [];
-  const hasMore = page?.hasMore ?? false;
+  const earnings = canSync && earningsQuery.data?.owner === owner ? earningsQuery.data : null;
+  const sourceRides = (source: HistorySource | null) => canSync && source?.owner === owner ? source.rides : NO_RIDES;
+  const allRides = useMemo(() => buildRideHistory(
+    sourceRides(sessions.data), sourceRides(routes.data), sourceRides(summaries.data),
+    files.data?.owner === owner ? files.data.files : NO_FILES, earnings?.matches,
+  ), [sessions.data, routes.data, summaries.data, files.data, earnings, owner, canSync]);
+  const filteredRides = useMemo(() => filterRideHistory(allRides,
+    Date.now() - PERIOD_DAYS[timeFilter] * 86_400_000, filter), [allRides, timeFilter, filter]);
+  const rides = filteredRides.slice(0, historyLimit);
+  const distance = filteredRides.reduce((sum, ride) => sum + ride.distance, 0);
+  const hasMore = filteredRides.length > historyLimit;
+  const historyLoading = files.loading || (canSync && (sessions.loading || routes.loading || summaries.loading));
+  const historyError = files.error || (canSync && (sessions.error || routes.error || summaries.error));
+  const earningsError = canSync && earningsQuery.error;
 
   useEffect(() => {
     setHistoryLimit(HISTORY_PAGE_SIZE);
-  }, [principal, timeFilter, filter]);
+  }, [owner, timeFilter, filter]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
-    setEvidenceRefresh((value) => value + 1);
+    setEvidenceRefresh(value => value + 1);
     try {
-      await Promise.all([refetch(), refreshEarnings()]);
+      await Promise.all([sessions.refetch(), routes.refetch(), summaries.refetch(), files.refetch(), earningsQuery.refetch()]);
     } finally {
       setRefreshing(false);
     }
-  }, [refetch, refreshEarnings]);
+  }, [sessions.refetch, routes.refetch, summaries.refetch, files.refetch, earningsQuery.refetch]);
 
   const handleLoadMore = useCallback(() => {
-    if (!hasMore || historyLoading) return;
-    setHistoryLimit((prev) => prev + HISTORY_PAGE_SIZE);
-  }, [hasMore, historyLoading]);
+    if (hasMore) setHistoryLimit(prev => prev + HISTORY_PAGE_SIZE);
+  }, [hasMore]);
 
   const formatDate = (dateString: string) => {
     const date = new Date(dateString);
@@ -245,7 +160,7 @@ export function HistoryScreen() {
 
   const isInitialLoading = historyLoading && rides.length === 0;
 
-  const renderRideItem = useCallback(({ item }: { item: RideHistory }) => (
+  const renderRideItem = useCallback(({ item }: { item: HistoryRide }) => (
     <Card style={styles.rideCard}>
       <View style={styles.rideHeader}>
         <View style={styles.rideHeaderLeft}>
@@ -254,7 +169,8 @@ export function HistoryScreen() {
           </View>
           <View>
             <Text style={styles.rideType}>{item.routeType.charAt(0).toUpperCase() + item.routeType.slice(1)} Ride</Text>
-            <Text style={styles.rideDate}>{formatDate(item.date)}</Text>
+            <Text style={styles.rideDate}>{formatDate(new Date(item.startedAt).toISOString())}</Text>
+            <Text style={styles.rideDate}>{HISTORY_STATUS_LABELS[item.status]}</Text>
           </View>
         </View>
         <View style={styles.rideRewards}>
@@ -279,7 +195,7 @@ export function HistoryScreen() {
         </View>
         <View style={styles.statItem}>
           <Text style={styles.statLabel}>Max Speed</Text>
-          <Text style={styles.statValue}>{item.maxSpeed.toFixed(1)} km/h</Text>
+          <Text style={styles.statValue}>{item.maxSpeed === null ? '—' : `${item.maxSpeed.toFixed(1)} km/h`}</Text>
         </View>
       </View>
     </Card>
@@ -288,8 +204,13 @@ export function HistoryScreen() {
   const listHeader = useMemo(() => (
     <View style={styles.listHeader}>
       <SectionHeader title="Ride History" subtitle="Track your progress and achievements" />
-      <GuestBanner compact message="Guest and private rides stay on this device. Open Ride files to export them." />
+      <GuestBanner compact message="Sign in to view your account history. Private rides stay on the device where you recorded them." />
       <VerifiedRidesPanel refreshKey={evidenceRefresh} />
+      {(historyError || earningsError) && (
+        <Text style={styles.historyNotice} accessibilityRole="alert">
+          Some history or earnings could not load. Saved rides remain visible. Pull down to retry.
+        </Text>
+      )}
 
       <View style={styles.summaryContainer}>
         <Card style={styles.summaryCard}>
@@ -299,7 +220,7 @@ export function HistoryScreen() {
           >
             <Text style={styles.summaryLabel} numberOfLines={1}>Distance</Text>
             <Text style={styles.summaryValue} numberOfLines={1} adjustsFontSizeToFit>
-              {formatDistanceKm(page?.distance ?? 0)}
+              {formatDistanceKm(distance)}
             </Text>
             <Text style={styles.summaryUnit}>km</Text>
           </LinearGradient>
@@ -385,7 +306,7 @@ export function HistoryScreen() {
         </ScrollView>
       </View>
     </View>
-  ), [page?.distance, earnings, filter, timeFilter, evidenceRefresh]);
+  ), [distance, earnings, filter, timeFilter, evidenceRefresh, historyError, earningsError]);
 
   const listFooter = useMemo(
     () => (
@@ -413,7 +334,7 @@ export function HistoryScreen() {
     <Screen scroll={false} animate={false} contentStyle={{ flex: 1, paddingHorizontal: 0, paddingTop: 0 }}>
       <FlatList
         data={rides}
-        keyExtractor={(item) => item.id}
+        keyExtractor={(item) => item.key}
         renderItem={renderRideItem}
         ListHeaderComponent={listHeader}
         ListFooterComponent={listFooter}
@@ -423,18 +344,18 @@ export function HistoryScreen() {
           ) : (
             <View style={styles.emptyContainer}>
               <Ionicons name="bicycle-outline" size={48} color={colors.textTertiary} style={styles.emptyIcon} />
-              <Text style={styles.emptyText}>{isGuest ? 'No synced rides yet' : 'No rides yet'}</Text>
+              <Text style={styles.emptyText}>{historyError ? 'History unavailable' : 'No rides yet'}</Text>
               <Text style={styles.emptySubtext}>
-                {isGuest ? 'Record a guest ride from Track, or sign in from More to sync history.' : historyError ? 'Could not load your history. Pull down to retry.' : 'Shared rides appear here after processing.'}
+                {historyError ? 'Could not load all your history. Pull down to retry.' : isGuest ? 'Sign in from More to record rides and view your account history.' : 'Completed account rides and rides saved on this device appear here.'}
               </Text>
               <PressableScale
                 style={styles.emptyCtaButton}
                 scaleTo={0.96}
-                onPress={() => navigation.navigate('Track')}
-                accessibilityLabel="Record a ride"
+                onPress={() => navigation.navigate(isGuest ? 'MoreHome' : 'Track')}
+                accessibilityLabel={isGuest ? 'Sign in' : 'Record a ride'}
                 accessibilityRole="button"
               >
-                <Text style={styles.emptyCtaText}>Record a ride</Text>
+                <Text style={styles.emptyCtaText}>{isGuest ? 'Sign in' : 'Record a ride'}</Text>
               </PressableScale>
             </View>
           )
@@ -455,6 +376,7 @@ export function HistoryScreen() {
 }
 
 const styles = StyleSheet.create({
+  historyNotice: { color: colors.textSecondary, marginVertical: 12, lineHeight: 20 },
   listHeader: {
     paddingTop: 8,
   },
@@ -614,6 +536,8 @@ const styles = StyleSheet.create({
   },
   rideHeader: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
     justifyContent: 'space-between',
     alignItems: 'flex-start',
     marginBottom: 16,
@@ -623,6 +547,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
     flex: 1,
+    minWidth: 180,
   },
   routeIconContainer: {
     width: 48,
